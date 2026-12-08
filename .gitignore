@@ -60,3 +60,7 @@ jobs*.json
 bursts.geojson
 skyinsar_build.json
 skyinsar_run.log
+
+# Reviewer demo output
+reviewer_demo/demo_out/
+!reviewer_demo/data/*.tif

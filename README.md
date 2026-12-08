@@ -90,6 +90,14 @@ The default tropospheric correction (`troposphericDelay.method = opera`, NASA OP
 
 ## Quick start
 
+### Five-minute test without accounts
+
+[`reviewer_demo/`](reviewer_demo/) holds seven openEO interferograms of one burst and a script that runs `build` and MintPy on them and checks the outputs (temporary, for the review of the SkyInSAR paper):
+
+```bash
+bash reviewer_demo/run_demo.sh
+```
+
 ### End-to-end CDSE openEO workflow
 
 ```bash
