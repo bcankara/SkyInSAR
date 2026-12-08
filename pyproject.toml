@@ -1,0 +1,92 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "skyinsar"
+dynamic = ["version"]
+description = "Orbit-derived acquisition geometry and direct HDF5 stack builder for CDSE openEO Sentinel-1 interferograms in MintPy"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.10"
+authors = [
+    { name = "Burak Can Kara", email = "burakcan.kara@amasya.edu.tr" },
+]
+keywords = [
+    "InSAR",
+    "openEO",
+    "CDSE",
+    "MintPy",
+    "interferometry",
+    "geodesy",
+    "SAR",
+    "time-series",
+    "Sentinel-1",
+    "precise orbits",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: GIS",
+    "Topic :: Scientific/Engineering :: Physics",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "numpy",
+    "h5py",
+    "rasterio>=1.4",
+    "pyproj>=3.6",
+    "shapely>=2.0",
+    "openeo>=0.39",
+    "rich",
+    "questionary>=2.0",
+]
+
+[project.optional-dependencies]
+mintpy = [
+    "mintpy>=1.6",
+    "asf_search",
+    "fsspec",
+]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov",
+    "ruff",
+    "pre-commit",
+]
+
+[project.scripts]
+skyinsar = "skyinsar.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/bcankara/SkyInSAR"
+Repository = "https://github.com/bcankara/SkyInSAR"
+Documentation = "https://github.com/bcankara/SkyInSAR#readme"
+Changelog = "https://github.com/bcankara/SkyInSAR/blob/main/CHANGELOG.md"
+Issues = "https://github.com/bcankara/SkyInSAR/issues"
+
+[tool.hatch.version]
+path = "src/skyinsar/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skyinsar"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "realdata: tests requiring real CDSE openEO data (set SKYINSAR_REALDATA to enable)",
+]

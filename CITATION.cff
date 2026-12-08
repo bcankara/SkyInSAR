@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "SkyInSAR"
+abstract: >-
+  SkyInSAR builds MintPy-compatible Sentinel-1 InSAR time-series stacks
+  directly from Copernicus Data Space Ecosystem (CDSE) openEO burst
+  interferograms. It manages the cloud search, batch submission, monitoring,
+  and download lifecycle, reconstructs per-pixel viewing geometry, slant range,
+  and perpendicular baselines from Sentinel-1 precise orbits and a DEM, and
+  writes inputs/ifgramStack.h5, inputs/geometryGeo.h5, and mintpy.cfg without
+  intermediate raster splitting or sidecar files.
+type: software
+authors:
+  - family-names: "Kara"
+    given-names: "Burak Can"
+    orcid: "https://orcid.org/0000-0002-6933-0759"
+    affiliation: "Amasya University"
+version: "1.0.0"
+date-released: "2026-12-08"
+license: GPL-3.0-or-later
+repository-code: "https://github.com/bcankara/SkyInSAR"
+keywords:
+  - InSAR
+  - Sentinel-1
+  - openEO
+  - Copernicus Data Space Ecosystem
+  - MintPy
+  - time-series
+  - precise orbits

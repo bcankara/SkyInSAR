@@ -1,0 +1,19 @@
+name: skyinsar
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - mintpy
+  - asf_search
+  - fsspec
+  - numpy
+  - h5py
+  - rasterio>=1.4
+  - pyproj>=3.6
+  - shapely>=2.0
+  - openeo>=0.39
+  - rich
+  - questionary>=2.0
+  - pip:
+      - -e .

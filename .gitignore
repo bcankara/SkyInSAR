@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+dist/
+build/
+*.whl
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Testing
+.coverage
+htmlcov/
+.pytest_cache/
+
+# Distribution
+*.tar.gz
+
+# Ruff
+.ruff_cache/
+
+# Windows reserved device name created by stray redirections
+NUL
+
+# Temporary commit message files
+.commit_msg.tmp
+
+
+# Credentials and local configuration (never commit)
+.env
+.env.*
+*.pem
+*.key
+.cdsapirc
+refresh-tokens.json
+
+# SAR data and run outputs produced by skyinsar
+*.tif
+*.tiff
+*.h5
+*.EOF
+jobs*.json
+bursts.geojson
+skyinsar_build.json
+skyinsar_run.log
