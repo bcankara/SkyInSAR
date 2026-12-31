@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - unreleased
+
+### Added
+- `submit --wait-for-slot`: when the server's limit of jobs at the same time is reached, wait for a free place and send the remaining jobs.
+- The limit named by a refusal is recorded in the manifest (`request.job_limit`); later fresh submissions, dry runs and `--resume` warn when the jobs will not fit under it.
+- Error codes `SUBMIT-JOB-LIMIT` and `MANIFEST-BUSY`.
+
+### Fixed
+- A refusal at the job limit was reported as a network failure (`NET-UNREACHABLE`). It now says what was started and how to continue.
+- Two `submit` runs on one manifest at the same time could create, and pay for, the same pairs twice; the second is now refused (`MANIFEST-BUSY`).
+- Commands shown after a canceled or unstarted job quote manifest paths with spaces.
+
 ## [1.1.0] - 2026-12-25
 
 ### Fixed

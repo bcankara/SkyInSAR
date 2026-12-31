@@ -41,7 +41,8 @@ import shlex
 import sys
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -644,6 +645,14 @@ def build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="Create jobs on the backend without starting them (started: false).",
     )
     p_submit.add_argument(
+        "--wait-for-slot",
+        action="store_true",
+        help=(
+            "When the server's limit of jobs at the same time is reached, wait for a free "
+            "place and send the remaining jobs (default: stop; continue with --resume)."
+        ),
+    )
+    p_submit.add_argument(
         "--overwrite",
         action="store_true",
         help="Replace an existing manifest file on fresh submission.",
@@ -1226,7 +1235,7 @@ def _ignored_on_continue(args: argparse.Namespace, mode: str) -> list[str]:
     """``submit`` options that --resume / --retry would not use (those changed from default)."""
     used = {
         "command", "resume", "retry", "manifest", "no_start", "start_delay", "auth_timeout",
-        "as_json", "yes", "quiet", "verbose", "debug", "no_color",
+        "wait_for_slot", "as_json", "yes", "quiet", "verbose", "debug", "no_color",
     }
     if mode == "resume":
         used.add("max_pairs_per_job")
@@ -1246,7 +1255,12 @@ def _cmd_submit(args: argparse.Namespace) -> int:
         "no_start": args.no_start,
         "start_delay": args.start_delay,
         "auth_timeout": args.auth_timeout,
+        "wait_for_slot": args.wait_for_slot,
     }
+    if args.wait_for_slot and args.no_start:  # before any search, login or question
+        raise coded(
+            "INPUT-CONFLICT", "--wait-for-slot has nothing to wait for with --no-start."
+        )
 
     # --- Resume / retry modes ---
     for mode_name, mode_value in (("resume", args.resume), ("retry", args.retry)):
@@ -1298,10 +1312,12 @@ def _cmd_submit(args: argparse.Namespace) -> int:
             if res.get("already_started"):
                 print(f"{_plural(len(res['already_started']), 'job')} had already been started")
             if res.get("not_started"):
+                from skyinsar.openeo_client import shell_path
+
                 print(
                     f"Warning: {_plural(len(res['not_started']), 'unstarted job')} failed or "
                     "canceled and not started; send again with `skyinsar submit --retry "
-                    f"{manifest_path}`.",
+                    f"{shell_path(manifest_path)}`.",
                     file=sys.stderr,
                 )
         else:
@@ -1581,6 +1597,27 @@ def _udp_lines(res: dict[str, Any]) -> list[str]:
     return lines
 
 
+@contextmanager
+def _naming_unsent(
+    later: list[dict[str, Any]], paths: dict[str, Path]
+) -> Iterator[None]:
+    """When one direction ends early (error or Ctrl+C), say which were not submitted at all."""
+    from skyinsar.openeo_client import shell_path
+
+    try:
+        yield
+    except (Exception, KeyboardInterrupt):
+        for plan in later:
+            print(
+                f"{plan['direction'].capitalize()} was not submitted at all. Submit it "
+                f"with the same options plus --track {plan['track']} --burst-id "
+                f"{plan['burst_id']} --sub-swath {plan['swath']} -m "
+                f"{shell_path(paths[plan['direction']])} (without --direction).",
+                file=sys.stderr,
+            )
+        raise
+
+
 def _cmd_submit_suggested(args: argparse.Namespace, common: dict[str, Any]) -> int:
     """Suggest the best burst per direction, show it, confirm, then submit."""
     from skyinsar import api
@@ -1672,8 +1709,27 @@ def _cmd_submit_suggested(args: argparse.Namespace, common: dict[str, Any]) -> i
     if any(n > 1 for n in per_direction.values()):
         print(f"All bursts: {_search_command(args)}", file=out)
 
+    conn = None
+    known_limit = None if args.no_start else api._known_job_limit(args.manifest)
+
+    def _check_job_limit() -> None:
+        """Warn once, for the jobs of all directions; log in only if a limit is known."""
+        nonlocal conn
+        if known_limit is None:
+            return
+        if not args.dry_run:
+            conn = api.connect(auth_timeout=args.auth_timeout)
+        api._warn_job_limit(
+            known_limit,
+            sum(p["num_jobs"] for p in plans),
+            connection=conn,
+            wait_for_slot=args.wait_for_slot,
+            preview=args.dry_run,
+        )
+
     if args.dry_run:
         confirmation = "dry-run"
+        _check_job_limit()
     elif args.yes:
         low = [p for p in plans if p["low_coverage"]]
         if low:
@@ -1686,6 +1742,7 @@ def _cmd_submit_suggested(args: argparse.Namespace, common: dict[str, Any]) -> i
                 f"--yes refused: coverage below --min-coverage {args.min_coverage:g}%: {names}.",
             )
         confirmation = "yes"
+        _check_job_limit()
     else:
         if not _stdin_is_tty():
             raise coded(
@@ -1698,6 +1755,7 @@ def _cmd_submit_suggested(args: argparse.Namespace, common: dict[str, Any]) -> i
                 "(see above).",
                 file=sys.stderr,
             )
+        _check_job_limit()
         print("Submit? [y/N] ", end="", file=sys.stderr, flush=True)
         try:
             answer = input().strip().lower()
@@ -1712,13 +1770,15 @@ def _cmd_submit_suggested(args: argparse.Namespace, common: dict[str, Any]) -> i
             return EXIT_OK
         confirmation = "interactive"
 
-    conn = None if args.dry_run else api.connect(auth_timeout=args.auth_timeout)
+    if conn is None and not args.dry_run:
+        conn = api.connect(auth_timeout=args.auth_timeout)
     results: list[dict[str, Any]] = []
     udp_shown = False
-    for plan in plans:
+    for number, plan in enumerate(plans):
         manifest_path = paths[plan["direction"]]
-        # the plan block above already printed these warnings
-        with api.warnings_shown(plan["network_plan"]["warnings"]):
+        # the plan block above already printed these warnings; the job limit was checked
+        shown = [*plan["network_plan"]["warnings"], api.JOB_LIMIT_WARNED]
+        with api.warnings_shown(shown), _naming_unsent(plans[number + 1 :], paths):
             res = api.submit(
                 manifest=manifest_path,
                 start=args.start,

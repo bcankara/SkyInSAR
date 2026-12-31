@@ -22,6 +22,7 @@ Print the generated reference with ``python -m skyinsar.errors --markdown``.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import urllib.error
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from typing import Any
 from skyinsar.constants import EXIT_ERROR, EXIT_EXISTS, EXIT_USAGE
 
 __all__ = [
+    "JOB_LIMIT_CODE",
     "REGISTRY",
     "ErrorSpec",
     "MintPyError",
@@ -40,6 +42,8 @@ __all__ = [
     "classify_network_error",
     "coded",
     "error_payload",
+    "is_job_limit",
+    "job_limit_value",
     "markdown_table",
     "spec_for",
 ]
@@ -189,6 +193,13 @@ def _specs() -> list[ErrorSpec]:
                   "Inspect the logs with `skyinsar status jobs.json --logs`, then re-submit "
                   "the failed jobs in smaller batches with `skyinsar submit --retry jobs.json`.",
                   rt),
+        ErrorSpec("SUBMIT-JOB-LIMIT", EXIT_ERROR,
+                  "The server's limit of jobs at the same time is reached",
+                  "Continue later with `skyinsar submit --resume jobs.json`, or add "
+                  "--wait-for-slot to wait for free places.", rt),
+        ErrorSpec("MANIFEST-BUSY", EXIT_ERROR,
+                  "Another `skyinsar submit` is working on this manifest",
+                  "Let it finish or stop it, then run the command again.", rt),
         # --- MintPy (exit 1) ---
         ErrorSpec("MINTPY-MISSING", EXIT_ERROR, "MintPy is not installed",
                   'Install it with `pip install "skyinsar[mintpy]"` or '
@@ -438,13 +449,39 @@ def _http_status(exc: BaseException) -> int | None:
     return sc if isinstance(sc, int) else None
 
 
+JOB_LIMIT_CODE = "ConcurrentJobLimit"
+"""openEO error code with which the backend refuses to start one job too many."""
+
+_JOB_LIMIT_NUMBER = re.compile(r"\blimit\s*(?:of\b|:|=)?\s*\(?\s*(\d+)", re.IGNORECASE)
+
+
+def is_job_limit(exc: BaseException) -> bool:
+    """True for the refusal to start a job because too many are running or queued."""
+    if getattr(exc, "code", None) == JOB_LIMIT_CODE:
+        return True
+    return _http_status(exc) in (400, 429) and JOB_LIMIT_CODE in str(exc)
+
+
+def job_limit_value(exc: BaseException) -> int | None:
+    """The limit named in a job-limit refusal, or None if it names none."""
+    match = _JOB_LIMIT_NUMBER.search(str(getattr(exc, "message", None) or exc))
+    value = int(match.group(1)) if match else 0
+    return value if value > 0 else None
+
+
 def classify_network_error(exc: BaseException, *, what: str = "request") -> SkyInsarError | None:
     """Map a transport or HTTP failure to a catalogued error, or None if it is not one.
 
+    A job-limit refusal (:func:`is_job_limit`) -> ``SUBMIT-JOB-LIMIT``;
     HTTP 429 -> ``NET-RATE-LIMIT``; HTTP 401/403 -> ``AUTH-FAILED``; other HTTP errors,
     ``URLError``, timeouts and connection errors -> ``NET-UNREACHABLE``.
     """
     status = _http_status(exc)
+    if is_job_limit(exc):
+        return coded(
+            "SUBMIT-JOB-LIMIT",
+            f"{what} stopped at the server's limit of jobs at the same time: {exc}",
+        )
     if status == 429:
         return coded("NET-RATE-LIMIT", f"{what} was rate limited by the server (HTTP 429): {exc}")
     if status in (401, 403):

@@ -256,7 +256,7 @@ skyinsar submit --resume jobs.json
 skyinsar submit --retry jobs.json
 ```
 
-`--resume` and `--retry` work from the manifest only. Options they would not use (`--dry-run`, `--max-credits`, `--overwrite`, period, area, burst, pairing, looks, ...) are refused with `INPUT-CONFLICT`; `--no-start`, `--start-delay`, `--auth-timeout` and, for `--resume`, `--max-pairs-per-job` are accepted. `--resume` reads the status of each job recorded as not started and starts only those still `created`. `--retry` does not send pairs that another active job already holds (for example after a retry that failed half way).
+`--resume` and `--retry` work from the manifest only. Options they would not use (`--dry-run`, `--max-credits`, `--overwrite`, period, area, burst, pairing, looks, ...) are refused with `INPUT-CONFLICT`; `--no-start`, `--start-delay`, `--auth-timeout`, `--wait-for-slot` and, for `--resume`, `--max-pairs-per-job` are accepted. `--resume` reads the status of each job recorded as not started and starts only those still `created`. `--retry` does not send pairs that another active job already holds (for example after a retry that failed half way).
 
 `--resume` also reports jobs that had been started elsewhere, and unstarted jobs that have failed or were canceled (send those with `--retry`); with `--json` these are `already_started` and `not_started`, present only when not empty. `--max-pairs-per-job` cannot be combined with `--retry`.
 
@@ -267,6 +267,37 @@ When `--overwrite` (also together with `--dry-run`) replaces a manifest that lis
 Key options: `--bbox` / `--point` / `--aoi` (exactly one), `--direction`, `--yes`, `--min-coverage` (`90`), `--coverage-tie` (`5`), `--credit-reference`, `--credits-per-pair`, `--max-credits`, `--no-bridge`, `--max-bridge-days` (default `48` days), `--months 4,5,6` (only these calendar months), `--min-interval DAYS` or `--date-step N` (thin the dates before pairing; not together; see the note on thinning below), `--long-baselines 90,365` with the required `--long-tolerance DAYS` (extra long pairs), `--require-connected` (stop if the network has more than one group), `--max-temporal-baseline` (default `24` days), `--connections` (default `2`), `--max-pairs-per-job` (default `6`), `--rlooks` (`4`), `--alooks` (`1`), `--coh-window-rg` (`10`), `--coh-window-az` (`2`), `--udp-param`, `--udp-crop-aoi`, `--job-option`, `--start-delay` (`5.0` s), `--auth-timeout` (`600.0` s), `--no-start`, `--overwrite`, `--json`.
 
 **Thinning and the temporal baseline.** `--min-interval` and `--date-step` do not change `--max-temporal-baseline` (`24` days). When the thinned dates are too far apart for `--connections` pairs per date within that limit, the plan warns and the network has few or no closed triplets (`num_triplets` in `network_plan`), so loop closure cannot check the pairs. Raising `--max-temporal-baseline` to about spacing times `--connections` (for example 96 days for 48-day spacing) restores them and adds pairs and credits. Above `48` days the plan also notes that `--max-bridge-days` is below the baseline; raise it too if bridge pairs should reach as far.
+
+### The limit of jobs at the same time
+
+The server lets one account have only a limited number of jobs queued or running. On CDSE the limit is set per account and is named only when the server refuses to start a job (for example `concurrent job limit (30) is reached`). Creating jobs is not limited, only starting them.
+
+By default `submit` (also `--resume` and `--retry`) stops at the refusal with `SUBMIT-JOB-LIMIT` and exit code `1`. The message tells how many jobs were started, how many are created but not started and how many pairs have no job yet. When places are free again, continue:
+
+```bash
+skyinsar submit --resume jobs.json
+```
+
+After a stopped `--retry`, run `--resume` first (it starts the replacements already created) and then `--retry` for the other failed jobs. With two orbit directions, a direction that was not reached has no manifest; the command names it and the options that submit it, also after Ctrl+C.
+
+To wait for free places instead and send the remaining jobs:
+
+```bash
+skyinsar submit --resume jobs.json --wait-for-slot
+```
+
+- The refused job is tried again every 120 s, for as long as it takes. A job started elsewhere meanwhile is not started again; if it was canceled, the run ends with `JOB-FAILED`.
+- Ctrl+C is safe: the job ids are in the manifest and `--resume` continues.
+- `--wait-for-slot` cannot be combined with `--no-start` (`INPUT-CONFLICT`). The automatic retry of `download --wait` does not wait.
+- `skyinsar status` may be run during the wait.
+
+`--wait-for-slot` is listed by `skyinsar submit --help-all`; in Python it is `skyinsar.submit(..., wait_for_slot=True)`.
+
+**Warning before submitting.** A named limit is recorded in the manifest as `request.job_limit` (`max_concurrent`, `seen`). Later fresh submissions, dry runs and `--resume` use the newest record found in the manifest or in a `jobs*.json` of the working directory or the manifest's folder, and warn when the jobs to start, plus those already queued or running, will not fit. Without a record there is no warning.
+
+**One submission per manifest.** While a fresh submission, `--resume` or `--retry` works on a manifest, a second one (or a dry run that would overwrite it) of the same user on the same computer is refused with `MANIFEST-BUSY`, so that the same pairs are not created and paid for twice. The lock is a small file in `~/.cache/skyinsar/locks` and is released when the process ends. It does not reach across computers (nor between Windows and WSL).
+
+The codes are listed in [errors.md](errors.md).
 
 ### `skyinsar status`
 

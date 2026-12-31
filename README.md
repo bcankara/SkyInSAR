@@ -1,3 +1,7 @@
+> [!NOTE]
+> This is the development branch (`develop`, 1.1.1, not released). The released version is
+> 1.1.0, on `main` and on PyPI. Changes are listed in the [changelog](CHANGELOG.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-name-dark.svg">

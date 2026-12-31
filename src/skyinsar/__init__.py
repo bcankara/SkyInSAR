@@ -9,7 +9,7 @@ precise orbits, and a DEM (local or Copernicus GLO-30) without intermediate
 GeoTIFF splitting or ``.rsc`` sidecars.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 __author__ = "Burak Can Kara"
 __email__ = "burakcan.kara@amasya.edu.tr"
 __license__ = "GPL-3.0-or-later"

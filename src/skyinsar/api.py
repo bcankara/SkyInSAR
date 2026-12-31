@@ -572,9 +572,189 @@ def check_budget(estimate: float | None, max_credits: float | None, what: str = 
 
 _RESUME_HINT = (
     "--resume and --retry continue the jobs recorded in the manifest. Run them again "
-    "without the other options (they accept --no-start, --start-delay, --auth-timeout and, "
-    "for --resume, --max-pairs-per-job); they have no preview and no credit limit."
+    "without the other options (they accept --no-start, --start-delay, --auth-timeout, "
+    "--wait-for-slot and, for --resume, --max-pairs-per-job); they have no preview and no "
+    "credit limit."
 )
+
+# in warnings_shown(): the caller has already checked the job limit for all its submissions
+JOB_LIMIT_WARNED = "job-limit-warned"
+
+
+def _known_job_limit(manifest: str | Path) -> dict[str, Any] | None:
+    """The newest job limit that a refusal named, as recorded in a manifest, or None.
+
+    Read from ``manifest`` (and its per-direction names) and the ``jobs*.json`` files in
+    the working directory and the folder of ``manifest``. Unreadable and foreign files and
+    values are skipped.
+    """
+    from skyinsar import openeo_client as oc
+
+    base = Path(manifest)
+    paths = [base, *manifest_paths(base, ["ASCENDING", "DESCENDING"]).values()]
+    for locate in (Path.cwd, lambda: base.resolve().parent):
+        try:
+            paths += locate().glob("jobs*.json")
+        except OSError:  # also a working directory that no longer exists
+            continue
+    best: tuple[datetime, dict[str, Any]] | None = None
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            record = oc.load_manifest(path, require_job_ids=False)["request"]["job_limit"]
+            number = record["max_concurrent"]
+            seen = datetime.fromisoformat(record["seen"]).astimezone()
+        except Exception:  # noqa: BLE001 - only a hint for a warning
+            continue
+        if type(number) is int and number > 0 and (best is None or seen > best[0]):
+            best = seen, {"max_concurrent": number, "seen": record["seen"]}
+    return None if best is None else best[1]
+
+
+def _warn_job_limit(
+    known: dict[str, Any] | None,
+    new_jobs: int,
+    *,
+    manifest: str | Path | None = None,
+    connection: Any = None,
+    wait_for_slot: bool = False,
+    unstarted: Sequence[str] = (),
+    preview: bool = False,
+) -> None:
+    """Warn before anything is created when the jobs will not fit under a known limit.
+
+    ``manifest`` is named in the continue command; None when there is one per direction.
+    ``unstarted`` are recorded jobs that are to be started as well. Without ``connection``
+    the jobs already queued or running are not counted.
+    """
+    if known is None or JOB_LIMIT_WARNED in _SHOWN_WARNINGS.get():
+        return
+    from skyinsar import openeo_client as oc
+
+    states: dict[str, str] = {}
+    if connection is not None:
+        try:
+            rows = connection.list_jobs(limit=oc.JOB_LISTING_LIMIT)
+            states = {r["id"]: r["status"] for r in rows if r.get("id") and r.get("status")}
+        except Exception as exc:  # noqa: BLE001 - best effort
+            logger.debug("Jobs in use unknown (%s).", exc)
+    to_start = new_jobs + sum(1 for j in unstarted if states.get(j, "created") == "created")
+    in_use = sum(1 for state in states.values() if state in ("queued", "running"))
+    limit = known["max_concurrent"]
+    if not to_start or to_start + in_use <= limit:
+        return
+    busy = f" and {in_use} are already queued or running" if in_use else ""
+    if wait_for_slot:
+        outcome = "wait for free places (--wait-for-slot)"
+    else:
+        target = "" if manifest is None else (
+            f" with `skyinsar submit --resume {oc.shell_path(manifest)}`"
+        )
+        outcome = f"stop at the limit; it can then be continued{target}"
+    logger.warning(
+        "The server's limit of jobs at the same time was %d when it last refused a job "
+        "(%s). %d job(s) are to be started%s: %s %s.",
+        limit,
+        known["seen"],
+        to_start,
+        busy,
+        "submitting would" if preview else "this run will",
+        outcome,
+    )
+
+
+def _warn_resume_limit(
+    connection: Any, manifest_path: Path, max_pairs_per_job: int | None, wait_for_slot: bool
+) -> None:
+    """:func:`_warn_job_limit` for what a resume is about to start."""
+    from skyinsar import openeo_client as oc
+
+    known = _known_job_limit(manifest_path)
+    if known is None:
+        return
+    try:
+        manifest = oc.load_manifest(manifest_path)
+        request = manifest.get("request", {})
+        active = oc.active_jobs(manifest)
+        covered = {(p[0], p[1]) for j in active for p in j.get("pairs", [])}
+        rest = [p for p in request.get("pairs", []) if (p[0], p[1]) not in covered]
+        size = int(
+            max_pairs_per_job
+            or request.get("max_pairs_per_job")
+            or oc.DEFAULT_MAX_PAIRS_PER_JOB
+        )
+        new_jobs = len(oc.split_pairs_into_groups(rest, max_pairs_per_job=size))
+        unstarted = [j["job_id"] for j in active if not j.get("started")]
+    except Exception as exc:  # noqa: BLE001 - resume reports a bad manifest itself
+        logger.debug("Job limit not checked (%s).", exc)
+        return
+    _warn_job_limit(
+        known,
+        new_jobs,
+        manifest=manifest_path,
+        connection=connection,
+        wait_for_slot=wait_for_slot,
+        unstarted=unstarted,
+    )
+
+
+@contextmanager
+def _job_limit_report(
+    manifest_path: Path, *, retry: bool = False, waiting: bool = False
+) -> Iterator[None]:
+    """Add to ``SUBMIT-JOB-LIMIT`` what was sent and how to continue.
+
+    ``waiting``: the run already waited for free places, so that option is not suggested.
+    """
+    from skyinsar import openeo_client as oc
+
+    def _entries() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        manifest = oc.load_manifest(manifest_path)
+        return manifest.get("request") or {}, oc.active_jobs(manifest)
+
+    before: set[str] = set()
+    if retry:
+        try:
+            before = {j["job_id"] for j in _entries()[1]}
+        except Exception as exc:  # noqa: BLE001 - the retry reports a bad manifest itself
+            logger.debug("Manifest not read (%s).", exc)
+    try:
+        yield
+    except SkyInsarError as exc:
+        if exc.code != "SUBMIT-JOB-LIMIT":
+            raise
+        counts = ""
+        try:
+            request, jobs = _entries()
+            if retry:  # the states of the other jobs are not known here
+                jobs = [j for j in jobs if j["job_id"] not in before]
+            started = sum(1 for j in jobs if j.get("started", True))
+            if retry:
+                counts = (
+                    f" This run started {started} replacement job(s) and created "
+                    f"{len(jobs) - started} that could not be started."
+                )
+            else:
+                covered = {(p[0], p[1]) for j in jobs for p in j.get("pairs", [])}
+                missing = {(p[0], p[1]) for p in request.get("pairs", [])} - covered
+                counts = (
+                    f" Manifest now: {started} job(s) started, {len(jobs) - started} created "
+                    f"but not started, {len(missing)} pair(s) without a job."
+                )
+        except Exception as load_exc:  # noqa: BLE001 - never hide the refusal
+            logger.debug("Manifest not summarised (%s).", load_exc)
+        path = oc.shell_path(manifest_path)
+        hint = f"Continue later with `skyinsar submit --resume {path}`"
+        if retry:
+            hint += (
+                " (starts what was created), then "
+                f"`skyinsar submit --retry {path}` for the other failed jobs"
+            )
+        hint += "." if waiting else "; add --wait-for-slot to wait for free places."
+        raise coded(
+            "SUBMIT-JOB-LIMIT", f"{exc.message.rstrip('.')}.{counts}", hint=hint
+        ) from exc.__cause__
 
 
 def _backup_manifest(path: Path) -> None:
@@ -950,6 +1130,7 @@ def submit(
     long_baselines: Sequence[int] | str | None = None,
     long_tolerance: int | None = None,
     require_connected: bool = False,
+    wait_for_slot: bool = False,
 ) -> dict[str, Any]:
     """Generate SBAS pairs and submit CDSE openEO batch jobs, or resume/retry a manifest.
 
@@ -997,6 +1178,14 @@ def submit(
     dates and pairs, which ``resume`` and ``retry`` reuse unchanged. The network plan always
     carries a per-year table (``yearly``).
 
+    The backend limits how many jobs of one account run or wait at the same time and names
+    the limit only when it refuses a job. By default the refusal ends the call with
+    ``SUBMIT-JOB-LIMIT``; the manifest then holds what was sent, and ``resume`` continues.
+    ``wait_for_slot=True`` (also with ``resume`` and ``retry``; not with ``no_start``)
+    waits for a free place instead and sends the remaining jobs. A named limit is recorded
+    as ``request.job_limit`` and used to warn before later submissions. Only one
+    submission, resume or retry can work on a manifest at a time (``MANIFEST-BUSY``).
+
     Returns
     -------
     dict
@@ -1015,6 +1204,12 @@ def submit(
 
     if resume and retry:
         raise coded("INPUT-CONFLICT", "resume and retry are mutually exclusive.")
+    if wait_for_slot and no_start:
+        raise coded(
+            "INPUT-CONFLICT",
+            "wait_for_slot (--wait-for-slot) has nothing to wait for with no_start "
+            "(--no-start).",
+        )
     thinning_given = (
         months is not None or min_interval is not None or date_step is not None
         or long_baselines is not None or long_tolerance is not None or require_connected
@@ -1078,34 +1273,48 @@ def submit(
                 hint=_RESUME_HINT,
             )
         manifest_path = _require_manifest(manifest)
-        conn = _connection(connection, auth_timeout)
-        if resume:
-            with _remote("Resuming jobs"):
-                res = oc.resume_jobs(
+        with oc.manifest_lock(manifest_path):
+            conn = _connection(connection, auth_timeout)
+            if resume:
+                if not no_start:
+                    _warn_resume_limit(conn, manifest_path, max_pairs_per_job, wait_for_slot)
+                with (
+                    _job_limit_report(manifest_path, waiting=wait_for_slot),
+                    _remote("Resuming jobs"),
+                ):
+                    res = oc.resume_jobs(
+                        conn,
+                        manifest_path,
+                        start=not no_start,
+                        start_delay=delay,
+                        max_pairs_per_job=max_pairs_per_job,
+                        wait_for_slot=wait_for_slot,
+                    )
+                return {
+                    "mode": "resume",
+                    "manifest": res["manifest_path"],
+                    "started_existing": res["started_existing"],
+                    "created_new": res["created_new"],
+                    "total_jobs": len(res["manifest"].get("jobs", [])),
+                    **{k: res[k] for k in ("already_started", "not_started") if res.get(k)},
+                }
+            with (
+                _job_limit_report(manifest_path, retry=True, waiting=wait_for_slot),
+                _remote("Retrying failed jobs"),
+            ):
+                res = oc.retry_failed_jobs(
                     conn,
                     manifest_path,
                     start=not no_start,
                     start_delay=delay,
-                    max_pairs_per_job=max_pairs_per_job,
+                    wait_for_slot=wait_for_slot,
                 )
             return {
-                "mode": "resume",
+                "mode": "retry",
                 "manifest": res["manifest_path"],
-                "started_existing": res["started_existing"],
-                "created_new": res["created_new"],
-                "total_jobs": len(res["manifest"].get("jobs", [])),
-                **{k: res[k] for k in ("already_started", "not_started") if res.get(k)},
+                "retried": res["retried"],
+                "new_jobs": res["new_jobs"],
             }
-        with _remote("Retrying failed jobs"):
-            res = oc.retry_failed_jobs(
-                conn, manifest_path, start=not no_start, start_delay=delay
-            )
-        return {
-            "mode": "retry",
-            "manifest": res["manifest_path"],
-            "retried": res["retried"],
-            "new_jobs": res["new_jobs"],
-        }
 
     required = {
         "start": start,
@@ -1254,9 +1463,19 @@ def submit(
         extra=oc.request_udp_extra(request),
     )
 
+    known_limit = _known_job_limit(manifest_path)
+    if known_limit is not None:
+        request["job_limit"] = known_limit
+
     if dry_run:
-        _backup_manifest(manifest_path)
-        oc.save_manifest(manifest_path, [], request)
+        with oc.manifest_lock(manifest_path):  # not under a submission that is waiting
+            _backup_manifest(manifest_path)
+            oc.save_manifest(manifest_path, [], request)
+        if not no_start:
+            _warn_job_limit(
+                known_limit, len(groups), manifest=manifest_path,
+                wait_for_slot=wait_for_slot, preview=True,
+            )
         return {
             "mode": "dry-run",
             "manifest": str(manifest_path),
@@ -1276,21 +1495,38 @@ def submit(
     for message in network_plan["warnings"]:  # before anything is paid for
         if message not in _SHOWN_WARNINGS.get():
             logger.warning("%s", message)
-    conn = _connection(connection, auth_timeout)
-    _backup_manifest(manifest_path)
-    with _remote("Submitting jobs"):
-        submitted = oc.submit_job_groups(
-            conn,
-            groups,
-            manifest_path=manifest_path,
-            request=request,
-            start=not no_start,
-            start_delay=delay,
-            extra_fields=lambda group: {
-                "bridge_pairs": [p for p in group if p in bridge_set],
-                **({"long_pairs": [p for p in group if p in long_set]} if long_set else {}),
-            },
-        )
+    with oc.manifest_lock(manifest_path):
+        # checked again under the lock: another submission may just have written it
+        if manifest_path.exists() and not overwrite:
+            raise coded("MANIFEST-EXISTS", f"Manifest already exists: {manifest_path}.")
+        conn = _connection(connection, auth_timeout)
+        if not no_start:
+            _warn_job_limit(
+                known_limit, len(groups), manifest=manifest_path,
+                connection=conn, wait_for_slot=wait_for_slot,
+            )
+        _backup_manifest(manifest_path)
+        with (
+            _job_limit_report(manifest_path, waiting=wait_for_slot),
+            _remote("Submitting jobs"),
+        ):
+            submitted = oc.submit_job_groups(
+                conn,
+                groups,
+                manifest_path=manifest_path,
+                request=request,
+                start=not no_start,
+                start_delay=delay,
+                wait_for_slot=wait_for_slot,
+                extra_fields=lambda group: {
+                    "bridge_pairs": [p for p in group if p in bridge_set],
+                    **(
+                        {"long_pairs": [p for p in group if p in long_set]}
+                        if long_set
+                        else {}
+                    ),
+                },
+            )
     return {
         "mode": "submit",
         "manifest": str(manifest_path),

@@ -35,6 +35,14 @@ def _isolate_netrc(monkeypatch, tmp_path_factory):
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_locks(monkeypatch, tmp_path_factory):
+    """Manifest locks go to the test's temporary directory, not to the user's home."""
+    import skyinsar.openeo_client as _oc
+
+    monkeypatch.setattr(_oc, "_lock_dir", lambda: tmp_path_factory.getbasetemp() / "locks")
+
+
 EOF_TEMPLATE = """<?xml version="1.0" ?>
 <Earth_Explorer_File>
   <Data_Block type="xml">

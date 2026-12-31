@@ -12,6 +12,8 @@ atomic ``jobs.json`` manifests, status inspection that leaves remote jobs unchan
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import inspect
 import json
 import logging
@@ -19,13 +21,15 @@ import math
 import os
 import platform
 import re
+import shlex
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +37,13 @@ from typing import Any
 
 from skyinsar.cache import atomic_part_path, atomic_write_text
 from skyinsar.constants import EXIT_ERROR, EXIT_OK, EXIT_PENDING
-from skyinsar.errors import classify_network_error, coded
+from skyinsar.errors import (
+    SkyInsarError,
+    classify_network_error,
+    coded,
+    is_job_limit,
+    job_limit_value,
+)
 from skyinsar.selection import edge_margin_km
 
 logger = logging.getLogger(__name__)
@@ -747,46 +757,232 @@ def build_udp_params(
 ACCEPTED_STATUSES = ("queued", "running", "finished")
 
 
+SLOT_POLL_SECONDS = 120.0
+"""Pause between two tries to start a job that was refused at the job limit. The server
+repeats its dry run for every start request, so it is not asked more often."""
+
+
+def shell_path(path: str | Path) -> str:
+    """``path`` quoted, where needed, for a command shown to the user."""
+    text = str(path)
+    if os.name == "nt":
+        return f'"{text}"' if re.search(r"[\s&()^;,]", text) else text
+    return shlex.quote(text)
+
+
+def _take_over(manifest_path: str | Path, jobs: list[dict[str, Any]]) -> None:
+    """Bring into ``jobs`` what another process wrote to the manifest during a wait.
+
+    ``skyinsar status`` records credit usage; callers hold references to the entries, so
+    they are updated in place. Entries with an unknown job id are appended.
+    """
+    try:
+        disk = load_manifest(manifest_path).get("jobs", [])
+    except Exception as exc:  # noqa: BLE001 - the ids in memory must still be saved
+        logger.warning("Could not re-read %s (%s).", manifest_path, exc)
+        return
+    known = {entry.get("job_id"): entry for entry in jobs}
+    for other in disk:
+        entry = known.get(other.get("job_id"))
+        if entry is None:
+            jobs.append(other)
+            continue
+        for key in ("costs", "usage", "usage_read_at"):
+            if key in other:
+                entry[key] = other[key]
+
+
+class _Slots:
+    """How one operation treats the job limit, and whether it has waited for a place."""
+
+    def __init__(self, wait: bool = False, continue_with: str | None = None) -> None:
+        self.wait = wait
+        self.continue_with = continue_with
+        self.waited = False
+
+    def save(
+        self, manifest_path: str | Path, jobs: list[dict[str, Any]], request: dict[str, Any]
+    ) -> None:
+        """:func:`save_manifest`, keeping what others wrote once this run has waited."""
+        if self.waited:
+            _take_over(manifest_path, jobs)
+        save_manifest(manifest_path, jobs, request)
+
+    def handler(
+        self, title: str, record: Callable[[int], None] | None = None
+    ) -> Callable[[int | None], bool]:
+        """``on_limit`` of :func:`_start_job` for the job ``title``."""
+        announced = False
+
+        def _refused(limit: int | None) -> bool:
+            nonlocal announced
+            if limit is not None and record is not None:
+                record(limit)
+            if not self.wait:
+                return False
+            if announced:
+                logger.info("Still no free place for %s.", title)
+            else:
+                announced = True
+                safe = (
+                    f" Ctrl+C is safe; continue later with {self.continue_with}."
+                    if self.continue_with
+                    else ""
+                )
+                logger.warning(
+                    "The server's limit of jobs at the same time%s is reached; waiting to "
+                    "start %s, trying every %.0f s.%s",
+                    "" if limit is None else f" ({limit})",
+                    title,
+                    SLOT_POLL_SECONDS,
+                    safe,
+                )
+            self.waited = True
+            return True
+
+        return _refused
+
+
+def _note_job_limit(
+    slots: _Slots,
+    manifest_path: str | Path,
+    jobs: list[dict[str, Any]],
+    request: dict[str, Any],
+    limit: int,
+) -> None:
+    """Remember in the manifest the limit that a refusal named; never raises."""
+    try:
+        request["job_limit"] = {
+            "max_concurrent": limit,
+            "seen": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        slots.save(manifest_path, jobs, request)
+    except Exception as exc:  # noqa: BLE001 - must not hide the refusal
+        logger.warning("Could not record the job limit in %s: %s", manifest_path, exc)
+
+
+def _lock_dir() -> Path:
+    """Folder of the lock files: the home directory, the same for a shell and a cron job.
+
+    Not the temporary directory or the configurable cache directory, which can differ
+    between two processes of one user (``TMPDIR``, ``SKYINSAR_CACHE_DIR``).
+    """
+    return Path.home() / ".cache" / "skyinsar" / "locks"
+
+
+@contextmanager
+def manifest_lock(path: str | Path) -> Iterator[None]:
+    """Keep a second process from submitting the pairs of the same manifest.
+
+    An exclusive, non-blocking OS lock on a file in :func:`_lock_dir`, released by
+    the system when the process ends. Held elsewhere: ``MANIFEST-BUSY``. A lock that
+    cannot be set up at all is skipped. The empty file is left in place, because removing
+    it would let another process lock a second file of the same name. Not re-entrant.
+    """
+    key = os.path.normcase(str(Path(path).resolve()))
+    name = f"skyinsar-{hashlib.sha256(os.fsencode(key)).hexdigest()[:24]}.lock"
+    handle = None
+    try:
+        folder = _lock_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        handle = open(folder / name, "a+b")  # noqa: SIM115
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        busy = handle is not None and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+        if handle is not None:
+            handle.close()
+            handle = None
+        if busy:
+            raise coded(
+                "MANIFEST-BUSY",
+                f"Another `skyinsar submit` is working on {path}; nothing was submitted.",
+            ) from None
+        logger.debug("No lock for %s (%s).", path, exc)
+    except RuntimeError as exc:  # no home directory
+        logger.debug("No lock for %s (%s).", path, exc)
+    try:
+        yield
+    finally:
+        if handle is not None:
+            handle.close()  # closing releases the lock
+
+
 def _start_job(
     job: Any,
     job_id: str,
     *,
     sleep: Callable[[float], None] | None = None,
     max_retries: int = 5,
+    on_limit: Callable[[int | None], bool] | None = None,
 ) -> None:
     """``job.start()`` that never starts a job twice.
 
     After a transient error the outcome is unknown, so the status is read first: start is
     called again only while the job is still ``created``; ``queued``, ``running`` or
     ``finished`` means the first call was accepted. Otherwise the error is raised.
+
+    A refusal at the job limit leaves the job ``created``. ``on_limit(limit)`` is told
+    about it; if it returns True, the call is repeated every :data:`SLOT_POLL_SECONDS`
+    (after a status read), else the refusal is raised.
     """
     sleep_fn = sleep or time.sleep
-    for attempt in range(max_retries + 1):
+    attempt = 0  # transient errors since the last refusal
+    while True:
         try:
             job.start()
             return
         except Exception as exc:
-            retryable, retry_after = _is_retryable_error(exc)
-            if not retryable:
-                raise
-            delay = min(60.0, retry_after if retry_after is not None else 2.0 * 2**attempt)
-            logger.warning(
-                "Transient error during job.start(%s) (%s); checking the job in %.1f s.",
-                job_id,
-                exc,
-                delay,
-            )
+            refused = is_job_limit(exc)
+            if refused:
+                if on_limit is None or not on_limit(job_limit_value(exc)):
+                    raise
+                attempt = 0
+                delay = SLOT_POLL_SECONDS
+            else:
+                retryable, retry_after = _is_retryable_error(exc)
+                if not retryable:
+                    raise
+                delay = min(60.0, retry_after if retry_after is not None else 2.0 * 2**attempt)
+                logger.warning(
+                    "Transient error during job.start(%s) (%s); checking the job in %.1f s.",
+                    job_id,
+                    exc,
+                    delay,
+                )
             sleep_fn(delay)
             try:
                 status = with_retry(
                     job.status, sleep=sleep_fn, operation=f"job.status({job_id})"
                 )
-            except Exception:
+            except Exception as status_exc:
+                logger.warning("Could not read the status of %s: %s", job_id, status_exc)
                 raise exc from None
             if status in ACCEPTED_STATUSES:
                 return
-            if status != "created" or attempt >= max_retries:
+            if status != "created":
+                logger.warning("Job %s is %s; not started.", job_id, status)
+                if refused:
+                    raise coded(
+                        "JOB-FAILED",
+                        f"Job {job_id} is {status}; it ended while it waited for a free "
+                        "place and was not started.",
+                        hint="Send the remaining jobs with `skyinsar submit --resume "
+                        "jobs.json`, then this one again with `skyinsar submit --retry "
+                        "jobs.json`.",
+                    ) from exc
                 raise
+            if not refused:
+                if attempt >= max_retries:
+                    raise
+                attempt += 1
 
 
 def submit_insar_job(
@@ -812,6 +1008,9 @@ def submit_insar_job(
     start: bool = True,
     on_created: Callable[[dict[str, Any]], None] | None = None,
     sleep: Callable[[float], None] | None = None,
+    wait_for_slot: bool = False,
+    slots: _Slots | None = None,
+    record_limit: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
     """Create a single openEO InSAR batch job and optionally start it (two-phase safe).
 
@@ -821,6 +1020,10 @@ def submit_insar_job(
 
     ``udp_params`` are extra UDP arguments that override SkyInSAR's own values;
     ``job_options`` go to ``create_job(job_options=...)``.
+
+    ``wait_for_slot`` waits instead of failing when the server's job limit is reached;
+    ``slots`` (which then decides) and ``record_limit`` are used by callers that keep a
+    manifest.
     """
     params = build_udp_params(
         burst_id=burst_id,
@@ -892,7 +1095,8 @@ def submit_insar_job(
         on_created(record)
 
     if start:
-        _start_job(job, job.job_id, sleep=sleep)
+        on_limit = (slots or _Slots(wait_for_slot)).handler(job_title, record_limit)
+        _start_job(job, job.job_id, sleep=sleep, on_limit=on_limit)
         record["started"] = True
         logger.info("Started Job ID: %s", job.job_id)
 
@@ -929,14 +1133,22 @@ def submit_job_groups(
     sleep: Callable[[float], None] | None = None,
     retry_of: str | None = None,
     extra_fields: Callable[[list[list[str]]], dict[str, Any]] | None = None,
+    wait_for_slot: bool = False,
+    slots: _Slots | None = None,
 ) -> list[dict[str, Any]]:
     """Submit a sequence of pair groups with atomic ``started: false -> true`` saves.
 
     ``extra_fields(group)`` may return additional manifest fields for the job created
     for ``group``; they are written together with the job id.
+
+    ``wait_for_slot`` waits for a free place when the server's job limit is reached
+    instead of raising; ``slots`` shares that state with a calling operation.
     """
     sleep_fn = sleep or time.sleep
     jobs = list(existing_jobs) if existing_jobs is not None else []
+    if slots is None:
+        command = f"`skyinsar submit --resume {shell_path(manifest_path)}`"
+        slots = _Slots(wait_for_slot, command)
     new_records: list[dict[str, Any]] = []
     # Provenance of the (moving) process definition at submission time; never fatal.
     provenance = _process_provenance(request)
@@ -946,6 +1158,19 @@ def submit_job_groups(
 
     for offset, group in enumerate(groups):
         part_num = start_part + offset
+        if slots.waited:
+            # hours may have passed: leave out pairs that a run on another computer, which
+            # the lock does not reach, has submitted meanwhile
+            _take_over(manifest_path, jobs)
+            held = {
+                (p[0], p[1])
+                for j in jobs
+                if not j.get("superseded_by") and j.get("job_id") != retry_of
+                for p in j.get("pairs", [])
+            }
+            group = [p for p in group if (p[0], p[1]) not in held]
+            if not group:
+                continue
 
         def _persist_created(rec: dict[str, Any], group: list[list[str]] = group) -> None:
             if retry_of is not None:
@@ -954,7 +1179,7 @@ def submit_job_groups(
                 rec.update(extra_fields(group))
             rec["process_provenance"] = provenance
             jobs.append(rec)
-            save_manifest(manifest_path, jobs, request)
+            slots.save(manifest_path, jobs, request)
 
         rec = submit_insar_job(
             connection,
@@ -977,9 +1202,11 @@ def submit_job_groups(
             start=start,
             on_created=_persist_created,
             sleep=sleep_fn,
+            slots=slots,
+            record_limit=lambda n: _note_job_limit(slots, manifest_path, jobs, request, n),
         )
         # Update manifest with started=True after job.start() succeeds
-        save_manifest(manifest_path, jobs, request)
+        slots.save(manifest_path, jobs, request)
         new_records.append(rec)
 
         if start and start_delay > 0 and offset + 1 < len(groups):
@@ -1001,6 +1228,7 @@ def resume_jobs(
     start_delay: float = DEFAULT_START_DELAY,
     max_pairs_per_job: int | None = None,
     sleep: Callable[[float], None] | None = None,
+    wait_for_slot: bool = False,
 ) -> dict[str, Any]:
     """Resume an incomplete ``jobs.json`` manifest.
 
@@ -1010,11 +1238,14 @@ def resume_jobs(
        ``--retry`` (``not_started``).
     2. Submits any remaining pairs from ``request["pairs"]`` not yet assigned
        to an active job, using atomic ``started: false -> true`` checkpoints.
+
+    ``wait_for_slot`` waits for a free place when the server's job limit is reached.
     """
     sleep_fn = sleep or time.sleep
     manifest = load_manifest(manifest_path)
     request = manifest.get("request", {})
     jobs = manifest.get("jobs", [])
+    slots = _Slots(wait_for_slot, f"`skyinsar submit --resume {shell_path(manifest_path)}`")
 
     started_existing: list[str] = []
     already_started: list[str] = []
@@ -1031,14 +1262,18 @@ def resume_jobs(
             if status in ACCEPTED_STATUSES:
                 already_started.append(jid)
             elif status == "created":
-                _start_job(connection.job(jid), jid, sleep=sleep_fn)
+                on_limit = slots.handler(
+                    str(entry.get("title") or jid),
+                    lambda n: _note_job_limit(slots, manifest_path, jobs, request, n),
+                )
+                _start_job(connection.job(jid), jid, sleep=sleep_fn, on_limit=on_limit)
                 started_existing.append(jid)
             else:
                 logger.warning("Job %s is %s; not started.", jid, status)
                 not_started.append(jid)
                 continue
             entry["started"] = True
-            save_manifest(manifest_path, jobs, request)
+            slots.save(manifest_path, jobs, request)
             if status == "created" and start_delay > 0 and idx + 1 < len(unstarted):
                 sleep_fn(start_delay)
 
@@ -1071,6 +1306,7 @@ def resume_jobs(
             start=start,
             start_delay=start_delay,
             sleep=sleep_fn,
+            slots=slots,
         )
 
     return {
@@ -1120,6 +1356,7 @@ def retry_failed_jobs(
     sleep: Callable[[float], None] | None = None,
     only: list[str] | None = None,
     auto: dict[str, Any] | None = None,
+    wait_for_slot: bool = False,
 ) -> dict[str, Any]:
     """Re-submit failed or canceled jobs with smaller pair chunks and mark ``superseded_by``.
 
@@ -1133,11 +1370,17 @@ def retry_failed_jobs(
     (see :func:`wait_and_retry_jobs`): ``{"attempt": n, "reason": str,
     "cost_per_pair": float | None}``; the replacements then carry ``auto_retry``,
     ``retry_attempt``, ``retry_reason``, ``retry_at`` and ``retry_cost_estimate``.
+    ``wait_for_slot`` waits for a free place when the server's job limit is reached.
     """
     sleep_fn = sleep or time.sleep
     manifest = load_manifest(manifest_path)
     request = manifest.get("request", {})
     jobs = manifest.get("jobs", [])
+    quoted = shell_path(manifest_path)
+    slots = _Slots(
+        wait_for_slot,
+        f"`skyinsar submit --resume {quoted}`, then `skyinsar submit --retry {quoted}`",
+    )
 
     retried: list[dict[str, Any]] = []
     new_jobs_all: list[dict[str, Any]] = []
@@ -1191,25 +1434,30 @@ def retry_failed_jobs(
         if "polarisation" not in job_req and "polarization" in entry:
             job_req["polarisation"] = entry["polarization"]
 
-        replacements = [] if not sub_groups else submit_job_groups(
-            connection,
-            sub_groups,
-            manifest_path=manifest_path,
-            request=job_req,
-            existing_jobs=jobs,
-            start=start,
-            start_delay=start_delay,
-            sleep=sleep_fn,
-            retry_of=jid,
-            extra_fields=_auto_fields,
-        )
+        try:
+            replacements = [] if not sub_groups else submit_job_groups(
+                connection,
+                sub_groups,
+                manifest_path=manifest_path,
+                request=job_req,
+                existing_jobs=jobs,
+                start=start,
+                start_delay=start_delay,
+                sleep=sleep_fn,
+                retry_of=jid,
+                extra_fields=_auto_fields,
+                slots=slots,
+            )
+        finally:
+            if "job_limit" in job_req:
+                request["job_limit"] = job_req["job_limit"]
         if auto is not None:
             entry["failure_reason"] = str(auto["reason"])
         # Keep original request object in manifest while syncing updated jobs list
         jobs.extend(replacements)
         replacement_ids = [r["job_id"] for r in replacements]
         entry["superseded_by"] = [*holders, *replacement_ids]
-        save_manifest(manifest_path, jobs, request)
+        slots.save(manifest_path, jobs, request)
 
         retried.append(
             {
@@ -1463,7 +1711,15 @@ def wait_and_retry_jobs(
             label = _job_label(entry)
             remaining_pairs, _ = uncovered_pairs(entry, manifest.get("jobs", []))
             if not remaining_pairs:  # nothing to submit, only the old entry to close
-                retry_failed_jobs(connection, manifest_path, sleep=sleep_fn, only=[jid])
+                try:
+                    with manifest_lock(manifest_path):
+                        retry_failed_jobs(
+                            connection, manifest_path, sleep=sleep_fn, only=[jid]
+                        )
+                except SkyInsarError as exc:
+                    if exc.code != "MANIFEST-BUSY":
+                        raise
+                    continue  # the other process is working on it
                 statuses.pop(jid, None)
                 continue
             attempt = int(entry.get("retry_attempt") or 0)
@@ -1475,7 +1731,7 @@ def wait_and_retry_jobs(
             if statuses.get(jid) == "canceled" and not (known and retryable):
                 say(
                     f"Job {label} was canceled; not re-submitted. Use `skyinsar submit "
-                    f"--retry {manifest_path}` to send it again."
+                    f"--retry {shell_path(manifest_path)}` to send it again."
                 )
                 continue
             if not retryable:
@@ -1496,14 +1752,19 @@ def wait_and_retry_jobs(
                 f"(automatic retry {attempt + 1} of {max_retries})."
             )
             try:
-                res = retry_failed_jobs(
-                    connection,
-                    manifest_path,
-                    start_delay=start_delay,
-                    sleep=sleep_fn,
-                    only=[jid],
-                    auto={"attempt": attempt + 1, "reason": reason, "cost_per_pair": per_pair},
-                )
+                with manifest_lock(manifest_path):
+                    res = retry_failed_jobs(
+                        connection,
+                        manifest_path,
+                        start_delay=start_delay,
+                        sleep=sleep_fn,
+                        only=[jid],
+                        auto={
+                            "attempt": attempt + 1,
+                            "reason": reason,
+                            "cost_per_pair": per_pair,
+                        },
+                    )
             except Exception as exc:
                 say(f"Job {label}: the automatic retry could not be submitted ({exc}).")
                 # wait for the replacements that were created before the failure; their
@@ -1755,7 +2016,7 @@ def _unstarted_note(
         return None
     return (
         f"{_plural(n, 'job')} never started, not waited for. Start with "
-        f"`skyinsar submit --resume {manifest_path}`."
+        f"`skyinsar submit --resume {shell_path(manifest_path)}`."
     )
 
 

@@ -57,6 +57,8 @@ Regenerate it with:
 | `NET-RATE-LIMIT` | 1 | Server rate limit (HTTP 429) | Wait a few minutes and run the same command again. If a submission was interrupted, continue it with `skyinsar submit --resume jobs.json`, optionally with a larger --start-delay. |
 | `NET-CATALOGUE` | 1 | CDSE catalogue query failed | The public burst catalogue returned an error. Retry later; the catalogue needs no login. |
 | `JOB-FAILED` | 1 | One or more remote jobs failed or were canceled | Inspect the logs with `skyinsar status jobs.json --logs`, then re-submit the failed jobs in smaller batches with `skyinsar submit --retry jobs.json`. |
+| `SUBMIT-JOB-LIMIT` | 1 | The server's limit of jobs at the same time is reached | Continue later with `skyinsar submit --resume jobs.json`, or add --wait-for-slot to wait for free places. |
+| `MANIFEST-BUSY` | 1 | Another `skyinsar submit` is working on this manifest | Let it finish or stop it, then run the command again. |
 | `MINTPY-MISSING` | 1 | MintPy is not installed | Install it with `pip install "skyinsar[mintpy]"` or `conda install -c conda-forge mintpy`. |
 | `MINTPY-FAILED` | 1 | MintPy exited with an error | Read skyinsar_run.log in the build directory; re-run a single step with `skyinsar run <build_dir> --dostep <step>`. |
 | `BUILD-SAME-DIR` | 1 | Output directory equals the input directory | Use a separate directory: `skyinsar build RAW_DIR -o OUT_DIR ...`. |
